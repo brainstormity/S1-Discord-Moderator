@@ -17,7 +17,7 @@ from discord import ui
 from database import Database, db_instance
 from profiler import UserProfileData, build_profile_container, evaluate_user_profile
 from typesafe import AsyncTypeSafe
-from container import create_container
+from container import create_container, discord_time
 
 logger = logging.getLogger("profiler.views")
 
@@ -103,7 +103,7 @@ class SampledMessagesPaginationView(ui.LayoutView):
             f"Showing messages `{start + 1}` to `{min(end, len(self.messages))}` of `{len(self.messages)}` total:\n"
         )
         for idx, m in enumerate(slice_msgs, start=start + 1):
-            ts = m.get("created_at", "Unknown")
+            ts = discord_time(m.get("created_at"))
             clean_content = m.get("content", "").replace("```", "")[:250]
             body += f"\n**#{idx} • Channel <#{m.get('channel_id', 'unknown')}> • {ts}**\n```{clean_content}```\n"
 

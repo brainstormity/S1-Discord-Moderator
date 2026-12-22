@@ -12,7 +12,6 @@ import pytest_asyncio
 
 from database import Database, GuildSettings
 from moderator import (
-    BanConfirmView,
     MessageModerator,
     ModLogActionView,
     PardonConfirmView,
@@ -508,56 +507,6 @@ async def test_pardon_confirm_view_execution(db: Database):
     parent_msg.edit.assert_called_once()
     edited_embed = parent_msg.edit.call_args[1]["embed"]
     assert "PARDONED AS FALSE FLAG" in edited_embed.title
-
-
-@pytest.mark.asyncio
-async def test_ban_confirm_view_execution(db: Database):
-    guild_id = 100
-    user_id = 300
-
-    off_id, _ = await db.record_offense(
-        guild_id=guild_id,
-        user_id=user_id,
-        channel_id=300,
-        message_content="wallet drainer link",
-        state_summary="context",
-        classification="SCAM_LINK",
-        confidence=0.99,
-        noul=0.99,
-        action_taken="TIMEOUT_10M",
-    )
-
-    parent_msg = AsyncMock(spec=discord.Message)
-    embed = discord.Embed(title="Alert")
-    parent_msg.embeds = [embed]
-    parent_msg.edit = AsyncMock()
-
-    ban_view = BanConfirmView(
-        offense_id=off_id,
-        user_id=user_id,
-        guild_id=guild_id,
-        parent_message=parent_msg,
-        db=db,
-    )
-
-    interaction = AsyncMock(spec=discord.Interaction)
-    interaction.user.guild_permissions.administrator = True
-    interaction.user.id = 888
-    interaction.user.mention = "<@888>"
-    interaction.response.edit_message = AsyncMock()
-    interaction.guild.ban = AsyncMock()
-
-    await ban_view.confirm_ban.callback(interaction)
-
-    # Ban executed on guild
-    interaction.guild.ban.assert_called_once()
-
-    # DB updated to BANNED
-    history = await db.get_user_offenses(guild_id, user_id)
-    assert history[0]["status"] == "BANNED"
-
-    # Parent message updated
-    parent_msg.edit.assert_called_once()
 
 
 class unittest_any:

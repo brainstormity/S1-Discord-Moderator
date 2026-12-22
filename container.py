@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import os
 import sys
 from typing import Optional
@@ -18,7 +19,20 @@ __all__ = (
     "create_container",
     "create_container_view",
     "CONTAINER_FOOTER",
+    "discord_time",
 )
+
+
+def discord_time(value: Optional[str]) -> str:
+    """Turn a stored ISO or SQLite date into a timestamp shown in each viewer's own time zone."""
+    try:
+        parsed = datetime.datetime.fromisoformat(value or "")
+    except ValueError:
+        return "Unknown time"
+    if parsed.tzinfo is None:  # SQLite's CURRENT_TIMESTAMP is UTC without saying so
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    unix = int(parsed.timestamp())
+    return f"<t:{unix}:f> (<t:{unix}:R>)"
 
 
 class ReplyView(discord.ui.LayoutView):

@@ -1,4 +1,4 @@
-"""User behavioral profiling engine using TypeSafe AI (Jev System One).
+"""User behavioral profiling engine using AI.
 
 Analyzes recent user message history across channels to build a multidimensional
 behavioral profile assessing Noobness, Spamminess, Scam Risk, Toxicity, and Community Value.
@@ -64,7 +64,6 @@ def build_profile_state(
 
     lines = [
         "=== DISCORD USER AUDIT DOSSIER ===",
-        f"Member: {member.name} (Display: {member.display_name}, ID: {member.id})",
         f"Account Created: {member.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')} ({account_age_days} days ago)",
         f"Joined Server: {member.joined_at.strftime('%Y-%m-%d %H:%M:%S UTC') if member.joined_at else 'Unknown'} ({server_age_days} days ago)",
         f"Server Roles: {', '.join([r.name for r in member.roles if r.name != '@everyone']) or 'None'}",
@@ -87,7 +86,7 @@ def build_profile_state(
         for idx, msg in enumerate(messages, 1):
             ts = msg.get("created_at", "Unknown Timestamp")
             cid = msg.get("channel_id", "unknown")
-            content = str(msg.get("content", "")).replace("\n", " ").strip()
+            content = str(msg.get("content", "")).replace("\n", " ").strip()[:300]  # keeps 100 messages within the token limit
             lines.append(f"[{idx}] [{ts}] (Channel ID: {cid}): \"{content}\"")
 
     lines.append("\n=== EVALUATION TASK ===")
@@ -102,7 +101,7 @@ async def evaluate_user_profile(
     prior_offenses: Optional[List[Dict[str, Any]]] = None,
     model: Optional[str] = None,
 ) -> UserProfileData:
-    """Evaluate a user's messages using TypeSafe AI Jev System One questions."""
+    """Evaluate a user's messages using AI questions."""
     now = datetime.datetime.now(datetime.timezone.utc)
     account_age_days = (now - member.created_at).days
     server_age_days = (now - member.joined_at).days if member.joined_at else 0
@@ -165,7 +164,7 @@ async def evaluate_user_profile(
             model=target_model,
         )
     except Exception as exc:
-        logger.exception("TypeSafe profile evaluation failed: %s", exc)
+        logger.exception("Profile evaluation failed: %s", exc)
         # Fallback profile on error
         return UserProfileData(
             user_id=member.id,

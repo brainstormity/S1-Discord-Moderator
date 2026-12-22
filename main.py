@@ -1,4 +1,4 @@
-"""Main entry point for the Discord Moderation Bot with TypeSafe AI (Jev System One).
+"""Main entry point for the Discord Moderation Bot .
 
 Configures Discord bot intents, registers slash commands, and connects the
 real-time on_message moderation pipeline.
@@ -20,11 +20,15 @@ from discord.ext import commands
 
 import config
 from database import db_instance
-from moderator import MessageModerator
+from classifier import MessageClassifier
+from gemini import AsyncGeminiDecisions
+from guards import DOMAIN, KNOWN_SITES
+from moderator import MessageModerator, ModLogButton
+from quota import QuotaGovernor
 from profiler import evaluate_user_profile
 from profile_views import ChannelSelectFallbackView, ProfileReportView, scrape_channel_history
 from typesafe import AsyncTypeSafe
-from container import create_container, create_container_view
+from container import create_container, create_container_view, discord_time
 
 # Configure logging
 logging.basicConfig(
@@ -34,7 +38,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("bot")
 
-class JevModerationBot(commands.Bot):
+class ModerationBot(commands.Bot):
     """Custom Bot class using setup_hook for safe, one-time startup initialization."""
 
     def __init__(self) -> None:
@@ -44,12 +48,19 @@ class JevModerationBot(commands.Bot):
         super().__init__(
             command_prefix=config.COMMAND_PREFIX,
             intents=intents,
+            max_messages=5000,
+            # Alerts quote members' messages, which must never ping anyone.
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     async def setup_hook(self) -> None:
         """One-time startup hook called before the bot connects to the Discord gateway."""
         # Initialize database schemas once
         await db_instance.init_db()
+        self.add_dynamic_items(ModLogButton)
+        if governor:
+            used, _ = await db_instance.get_api_usage(governor.day())
+            governor.restore(used)
         logger.info("Connected to database successfully.")
 
     async def on_ready(self) -> None:
@@ -57,14 +68,27 @@ class JevModerationBot(commands.Bot):
         logger.info("Bot is ready as %s (ID: %s)", self.user, self.user.id if self.user else "N/A")
 
 
-bot = JevModerationBot()
-typesafe_client = AsyncTypeSafe(api_key=config.TYPESAFE_API_KEY)
-moderator = MessageModerator(client=typesafe_client, db=db_instance)
+bot = ModerationBot()
+
+governor: Optional[QuotaGovernor] = None
+classifier: Optional[MessageClassifier] = None
+if config.AI_PROVIDER == "gemini":
+    governor = QuotaGovernor(config.GEMINI_RPM, config.GEMINI_TPM, config.GEMINI_RPD)
+    ai_client = AsyncGeminiDecisions(
+        config.GEMINI_API_KEY,
+        governor,
+        model=config.GEMINI_MODEL,
+        on_usage=lambda day, requests, tokens: db_instance.add_api_usage(day, requests, tokens),
+    )
+    classifier = MessageClassifier(ai_client, governor, max_batch=config.MAX_BATCH_SIZE)
+else:
+    ai_client = AsyncTypeSafe(api_key=config.TYPESAFE_API_KEY)
+moderator = MessageModerator(client=ai_client, db=db_instance, classifier=classifier, moderate_staff=config.MODERATE_STAFF)
 
 
 @bot.event
 async def on_message(message: discord.Message) -> None:
-    """Real-time message listener hooked into TypeSafe AI moderation and rolling message cache."""
+    """Real-time message listener hooked into AI moderation and rolling message cache."""
     # 1. Ignore messages from bots
     if message.author.bot:
         return
@@ -98,6 +122,39 @@ async def on_message(message: discord.Message) -> None:
     # 4. If message was not removed by moderation, allow normal command processing
     if not was_moderated:
         await bot.process_commands(message)
+
+
+@bot.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
+    """Watch for members who post messages and then delete them.
+
+    Bulk deletes (moderator purges, bans) are a different event and are never counted.
+    """
+    guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
+    if guild is None:
+        return
+    try:
+        await moderator.handle_delete(guild, payload.channel_id, payload.message_id)
+    except Exception as exc:
+        logger.exception("Unexpected error in delete handler: %s", exc)
+
+
+@bot.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
+    """Re-check edited messages, so a scam can't be edited into a harmless one."""
+    message = payload.message
+    if not message.guild or message.author.bot or not message.edited_at:
+        return
+    before = payload.cached_message
+    # Discord also sends this event when it adds a link preview; the text is unchanged.
+    if before is not None and before.content == message.content:
+        return
+    if before is None and "content" not in payload.data:
+        return
+    try:
+        await moderator.handle_message(message, edited=True)
+    except Exception as exc:
+        logger.exception("Unexpected error in edit handler: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +252,7 @@ async def set_mod_log(interaction: discord.Interaction, channel: discord.TextCha
     await db_instance.set_mod_log_channel(guild.id, channel.id)
     await interaction.response.send_message(
         f"✅ Moderation alert channel successfully set to {channel.mention}.\n"
-        f"Moderation alerts with interactive 1-click action buttons will now appear there.",
+        f"Moderation alerts with a pardon button will now appear there.",
         ephemeral=True,
     )
 
@@ -245,7 +302,7 @@ async def set_timeouts(
     )
 
 
-@bot.tree.command(name="set-thresholds", description="Adjust TypeSafe AI confidence thresholds.")
+@bot.tree.command(name="set-thresholds", description="Adjust AI confidence thresholds.")
 @app_commands.describe(
     tier1="Confidence threshold for Tier 1 high-confidence threats (default: 0.95)",
     tier2="Confidence threshold for Tier 2 medium-confidence threats (default: 0.70)",
@@ -266,6 +323,114 @@ async def set_thresholds(interaction: discord.Interaction, tier1: float, tier2: 
         f"• **Tier 1 (High Threat)**: `{tier1:.2f}`\n"
         f"• **Tier 2 (Medium Threat)**: `{tier2:.2f}`",
         ephemeral=True,
+    )
+
+
+@bot.tree.command(name="set-flood-guard", description="Set how fast members can post before a timeout.")
+@app_commands.describe(
+    messages="Messages allowed before it counts as flooding (default: 6, 0 turns it off)",
+    seconds="Time span in seconds (default: 8)",
+)
+@app_commands.checks.has_permissions(administrator=True)
+async def set_flood_guard(
+    interaction: discord.Interaction,
+    messages: app_commands.Range[int, 0, 50],
+    seconds: app_commands.Range[int, 1, 60] = 8,
+) -> None:
+    if not interaction.guild:
+        return
+    if 0 < messages < 3:
+        await interaction.response.send_message("❌ Use at least 3 messages, or 0 to turn it off.", ephemeral=True)
+        return
+    await db_instance.set_flood_guard(interaction.guild.id, messages, seconds)
+    text = f"✅ Posting `{messages}` messages in `{seconds}` seconds now causes a timeout." if messages else "✅ Flood guard is off."
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+@bot.tree.command(name="set-delete-guard", description="Time out members who keep sending and deleting messages.")
+@app_commands.describe(
+    deletes="Quick deletions before a timeout (default: 5, 0 turns it off)",
+    window_minutes="Time span in minutes (default: 10)",
+    timeout_hours="Timeout after the 5-minute warning (default: 24). Repeats last 7x longer",
+)
+@app_commands.checks.has_permissions(administrator=True)
+async def set_delete_guard(
+    interaction: discord.Interaction,
+    deletes: app_commands.Range[int, 0, 100],
+    window_minutes: app_commands.Range[int, 1, 1440] = 10,
+    timeout_hours: app_commands.Range[int, 1, 671] = 24,
+) -> None:
+    if not interaction.guild:
+        return
+    if 0 < deletes < 2:
+        await interaction.response.send_message("❌ Use at least 2 deletions, or 0 to turn it off.", ephemeral=True)
+        return
+    await db_instance.set_delete_guard(interaction.guild.id, deletes, window_minutes, timeout_hours)
+    if not deletes:
+        text = "✅ Send-and-delete guard is off."
+    else:
+        text = (
+            f"✅ Quickly deleting `{deletes}` messages within `{window_minutes}` minutes now causes a "
+            f"warning DM and a 5-minute timeout, then `{timeout_hours}` hours, and longer after that."
+        )
+        if not interaction.guild.me.guild_permissions.view_audit_log:
+            text += "\n⚠️ I need the **View Audit Log** permission for this to work."
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+@bot.tree.command(name="set-link-guard", description="Remove links to sites that aren't on the allowed list.")
+@app_commands.describe(enabled="On: only allowed sites. Off: any link that isn't a scam or spam")
+@app_commands.checks.has_permissions(administrator=True)
+async def set_link_guard(interaction: discord.Interaction, enabled: bool) -> None:
+    if not interaction.guild:
+        return
+    await db_instance.set_link_guard(interaction.guild.id, enabled)
+    text = "on. Use `/allow-site` to allow more sites" if enabled else "off. Scam links are still removed"
+    await interaction.response.send_message(f"✅ Link guard is {text}.", ephemeral=True)
+
+
+@bot.tree.command(name="allow-site", description="Allow members to post links to a site.")
+@app_commands.describe(domain="For example: example.com", remove="Remove it from the allowed list instead")
+@app_commands.checks.has_permissions(administrator=True)
+async def allow_site(interaction: discord.Interaction, domain: str, remove: bool = False) -> None:
+    if not interaction.guild:
+        return
+    domain = domain.strip().lower().split("://")[-1].split("/")[0].removeprefix("www.")
+    if not DOMAIN.fullmatch(domain):
+        await interaction.response.send_message("❌ Enter a site such as `example.com`.", ephemeral=True)
+        return
+    await db_instance.set_site_allowed(interaction.guild.id, domain, not remove)
+    sites = await db_instance.get_allowed_sites(interaction.guild.id)
+    added = ", ".join(f"`{s}`" for s in sites)[:1200] or "none"
+    known = ", ".join(sorted(KNOWN_SITES))
+    await interaction.response.send_message(
+        f"✅ **Added by this server**: {added}\n**Always allowed**: {known}", ephemeral=True
+    )
+
+
+@bot.tree.command(name="quota", description="Show how much of today's AI quota has been used.")
+@app_commands.checks.has_permissions(moderate_members=True)
+async def quota_command(interaction: discord.Interaction) -> None:
+    if governor is None or classifier is None:
+        await interaction.response.send_message("ℹ️ Quota tracking is only available with Gemini.", ephemeral=True)
+        return
+    _, tokens = await db_instance.get_api_usage(governor.day())
+    pace = governor.pace_interval()
+    body = (
+        "## 📊 AI quota\n"
+        f"• **Requests today**: `{governor.used_today:,}` of `{governor.rpd:,}`\n"
+        f"• **Last minute**: `{governor.requests_last_minute()}` of `{governor.rpm}` requests, "
+        f"`{governor.tokens_last_minute():,}` of `{governor.tpm:,}` tokens\n"
+        f"• **Tokens today**: `{tokens:,}`\n"
+        f"• **Resets**: <t:{int(governor.reset_at())}:R>\n"
+        f"• **Pace**: {f'saving quota, routine checks every {pace:.0f}s' if pace else 'normal'}\n\n"
+        "**Since the bot started**\n"
+        f"• **Messages checked**: `{classifier.checked:,}`\n"
+        f"• **Answered from cache**: `{classifier.reused:,}`\n"
+        f"• **Let through unchecked (queue full)**: `{classifier.shed:,}`"
+    )
+    await interaction.response.send_message(
+        view=create_container_view(create_container(body=body, accent_color=0x5865F2)), ephemeral=True
     )
 
 
@@ -294,12 +459,12 @@ async def user_offenses(interaction: discord.Interaction, user: discord.Member) 
 
     for off in offenses:
         status_emoji = "🔴" if off["status"] == "ACTIVE" else ("🟢" if off["status"] == "PARDONED" else "⚫")
-        created_str = off["created_at"]
+        created_str = discord_time(off["created_at"])
         clean_msg = off["message_content"].replace("```", "")[:120]
 
         body_lines.append(
             f"### {status_emoji} Offense #{off['id']} • {off['action_taken']} [{off['status']}]\n"
-            f"• **Channel**: <#{off['channel_id']}> | **Date**: `{created_str}`\n"
+            f"• **Channel**: <#{off['channel_id']}> | **Date**: {created_str}\n"
             f"• **Classification**: `{off['classification']}` (Conf: `{off['confidence']:.1%}`)\n"
             f"• **Content**: ```{clean_msg}```"
         )
@@ -318,7 +483,7 @@ async def user_offenses(interaction: discord.Interaction, user: discord.Member) 
 @app_commands.describe(user="The member to pardon")
 @app_commands.checks.has_permissions(administrator=True)
 async def pardon_user(interaction: discord.Interaction, user: discord.Member) -> None:
-    """Manually pardon a user and store feedback in Jev AI memory."""
+    """Manually pardon a user and store feedback in AI memory."""
     if not interaction.guild:
         return
 
@@ -332,29 +497,41 @@ async def pardon_user(interaction: discord.Interaction, user: discord.Member) ->
     latest = active_offenses[0]
 
     # Lift timeout if active
+    timeout_status = "No active timeout"
     if user.is_timed_out():
         try:
+            timeout_status = "Timeout lifted"
             await user.timeout(None, reason=f"Manually pardoned by {interaction.user}")
         except Exception as exc:
+            timeout_status = "⚠️ Could not lift the timeout. Check my permissions and role position"
             logger.warning("Could not lift timeout for %s: %s", user.id, exc)
 
     await db_instance.pardon_offense(latest["id"], interaction.user.id, notes="Manually pardoned via /pardon slash command")
     await interaction.response.send_message(
         f"✅ **Pardoned Offense #{latest['id']} for {user.mention}.**\n"
-        f"• Timeout lifted (if active).\n"
-        f"• Infraction record marked as PARDONED.\n"
-        f"• Precedent saved to Jev AI in-context memory for this server.",
+        f"• {timeout_status}.\n"
+        f"• Infraction record marked as PARDONED.",
         ephemeral=True,
+    )
+    await moderator.notify(
+        interaction.guild,
+        await db_instance.get_guild_settings(interaction.guild.id),
+        f"## 🟢 Offense #{latest['id']} pardoned\n"
+        f"• **User**: {user.mention} (`{user.id}`)\n"
+        f"• **Pardoned by**: {interaction.user.mention}\n"
+        f"• **Original action**: {latest['action_taken']} ({latest['classification']})\n"
+        f"• **Timeout**: {timeout_status}",
+        0x57F287,
     )
 
 
-@bot.tree.command(name="export-feedback", description="Export moderation feedback data (for TypeSafe AI tuning).")
+@bot.tree.command(name="export-feedback", description="Export moderation feedback data (for AI tuning).")
 @app_commands.describe(file_format="Format for the exported dataset (json or csv)")
 @app_commands.checks.has_permissions(administrator=True)
 async def export_feedback(
     interaction: discord.Interaction, file_format: Literal["json", "csv"] = "json"
 ) -> None:
-    """Export feedback records for evaluating and refining TypeSafe AI System One decision prompts."""
+    """Export feedback records for evaluating and refining moderation prompts."""
     if not interaction.guild:
         return
 
@@ -366,25 +543,25 @@ async def export_feedback(
     if file_format == "json":
         data_str = json.dumps(records, indent=2)
         file_bytes = io.BytesIO(data_str.encode("utf-8"))
-        filename = f"typesafe_feedback_guild_{interaction.guild.id}.json"
+        filename = f"feedback_guild_{interaction.guild.id}.json"
     else:
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=list(records[0].keys()))
         writer.writeheader()
         writer.writerows(records)
         file_bytes = io.BytesIO(output.getvalue().encode("utf-8"))
-        filename = f"typesafe_feedback_guild_{interaction.guild.id}.csv"
+        filename = f"feedback_guild_{interaction.guild.id}.csv"
 
     file_bytes.seek(0)
     discord_file = discord.File(fp=file_bytes, filename=filename)
     await interaction.response.send_message(
-        f"📁 Exported **{len(records)}** feedback record(s) for TypeSafe AI evaluation.",
+        f"📁 Exported **{len(records)}** feedback record(s) for AI evaluation.",
         file=discord_file,
         ephemeral=True,
     )
 
 
-@bot.tree.command(name="mod-config", description="View current server moderation settings and Jev AI status.")
+@bot.tree.command(name="mod-config", description="View current server moderation settings and AI status.")
 @app_commands.checks.has_permissions(administrator=True)
 async def mod_config(interaction: discord.Interaction) -> None:
     """View current guild settings and active false flag memory."""
@@ -405,15 +582,19 @@ async def mod_config(interaction: discord.Interaction) -> None:
         f"### ⏱️ Timeout Escalation\n"
         f"• **1st Timeout Duration**: `{settings.first_timeout_minutes}` mins (3rd Offense)\n"
         f"• **Subsequent Timeout**: `{settings.subsequent_timeout_minutes}` mins (4th+ Offenses)\n"
-        f"• **Model Override**: `{settings.model_override or 'Default (jev-latest)'}`\n\n"
-        f"### 🧠 Jev AI In-Context Memory\n"
-        f"**{len(recent_flags)}** active safe precedent(s) currently guiding Jev evaluations in this server."
+        f"• **AI Model**: `{settings.model_override or ai_client.model}`\n\n"
+        f"### 🚫 Spam & Deletion Guards\n"
+        f"• **Flood**: {f'`{settings.flood_messages}` messages in `{settings.flood_seconds}`s' if settings.flood_messages else 'off'}\n"
+        f"• **Links**: {'approved sites only' if settings.link_guard else 'any safe link'}\n"
+        f"• **Send-and-delete**: {f'`{settings.delete_limit}` in `{settings.delete_window_minutes}` min, warning then `{settings.delete_timeout_hours}`h timeout' if settings.delete_limit else 'off'}\n\n"
+        f"### 🧠 AI In-Context Memory\n"
+        f"**{len(recent_flags)}** active safe precedent(s) currently guiding AI checks in this server."
     )
 
     container = create_container(
         body=body,
         accent_color=0x5865F2,
-        footer_text=f"Guild ID: {interaction.guild.id} • TypeSafe Configuration",
+        footer_text=f"Guild ID: {interaction.guild.id} • Configuration",
     )
 
     await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
@@ -473,7 +654,7 @@ async def profile_user(
         fallback_view = ChannelSelectFallbackView(
             target_member=user,
             requested_count=message_count,
-            client=typesafe_client,
+            client=ai_client,
             db=db_instance,
             existing_cached_count=0,
         )
@@ -487,7 +668,7 @@ async def profile_user(
 
     # 4. Generate AI profile
     profile = await evaluate_user_profile(
-        client=typesafe_client,
+        client=ai_client,
         member=user,
         messages=messages,
         prior_offenses=prior_offenses,
@@ -497,7 +678,7 @@ async def profile_user(
     report_view = ProfileReportView(
         profile=profile,
         target_member=user,
-        client=typesafe_client,
+        client=ai_client,
         guild=interaction.guild,
         db=db_instance,
         requested_count=message_count,
@@ -510,7 +691,7 @@ async def profile_user(
     report_view = ProfileReportView(
         profile=profile,
         target_member=user,
-        client=typesafe_client,
+        client=ai_client,
         guild=interaction.guild,
         db=db_instance,
         requested_count=message_count,
@@ -542,7 +723,7 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
         fallback_view = ChannelSelectFallbackView(
             target_member=user,
             requested_count=25,
-            client=typesafe_client,
+            client=ai_client,
             db=db_instance,
             existing_cached_count=0,
         )
@@ -555,7 +736,7 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
         return
 
     profile = await evaluate_user_profile(
-        client=typesafe_client,
+        client=ai_client,
         member=user,
         messages=messages,
         prior_offenses=prior_offenses,
@@ -565,7 +746,7 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
     report_view = ProfileReportView(
         profile=profile,
         target_member=user,
-        client=typesafe_client,
+        client=ai_client,
         guild=interaction.guild,
         db=db_instance,
         requested_count=25,
@@ -595,6 +776,11 @@ async def help_command(interaction: discord.Interaction) -> None:
         "• `/unset-mod-log` — Remove the moderation alert channel.\n"
         "• `/set-timeouts` — Configure timeout durations for offenses.\n"
         "• `/set-thresholds` — Adjust AI detection sensitivity.\n"
+        "• `/set-flood-guard` — Set the message flood limit.\n"
+        "• `/set-delete-guard` — Time out members who keep sending and deleting.\n"
+        "• `/set-link-guard` — Allow only approved sites, or any safe link.\n"
+        "• `/allow-site` — Allow links to a site.\n"
+        "• `/quota` — View today's AI quota usage.\n"
         "• `/mod-config` — View current server moderation settings.\n"
         "• `/export-feedback` — Export false flags and threat logs.\n\n"
         "### ⚡ Shortcuts\n"
@@ -604,7 +790,7 @@ async def help_command(interaction: discord.Interaction) -> None:
     container = create_container(
         body=body,
         accent_color=0x5865F2,
-        footer_text="Jev Moderation Bot • Staff Reference Guide",
+        footer_text="S1 Discord Moderator • Staff Reference Guide",
     )
 
     await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
@@ -630,8 +816,11 @@ def main() -> None:
     if not config.DISCORD_TOKEN:
         logger.error("DISCORD_TOKEN environment variable is not set. Please update .env.")
         sys.exit(1)
-    if not config.TYPESAFE_API_KEY:
-        logger.warning("TYPESAFE_API_KEY is not set. TypeSafe AI evaluations will fail unless set.")
+    if not (config.GEMINI_API_KEY or config.TYPESAFE_API_KEY):
+        logger.warning("No AI key is set. Add GEMINI_API_KEY to .env; until then only the local guards work.")
+    if config.MODERATE_STAFF:
+        logger.warning("MODERATE_STAFF is on: staff are moderated like everyone else.")
+    logger.info("AI provider: %s (%s)", config.AI_PROVIDER, ai_client.model)
 
     bot.run(config.DISCORD_TOKEN)
 

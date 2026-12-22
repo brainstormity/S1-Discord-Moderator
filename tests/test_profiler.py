@@ -164,7 +164,7 @@ def test_build_profile_state():
     ]
 
     state = build_profile_state(member, messages, prior_offenses)
-    assert "Member: Bob" in state
+    assert "Bob" not in state and "12345" not in state  # identity is never sent to the AI
     assert "Prior Moderation Infractions: 1" in state
     assert "How do I verify?" in state
     assert "Where is the rules channel?" in state
@@ -363,7 +363,7 @@ async def test_profile_user_command_from_cache(db: Database):
     mock_typesafe = AsyncMock()
     mock_typesafe.evaluate = AsyncMock(return_value=make_mock_typesafe_response())
 
-    with patch("main.db_instance", db), patch("main.typesafe_client", mock_typesafe):
+    with patch("main.db_instance", db), patch("main.ai_client", mock_typesafe):
         await profile_user.callback(
             interaction=interaction,
             user=target_member,

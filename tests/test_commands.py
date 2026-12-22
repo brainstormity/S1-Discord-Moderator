@@ -215,8 +215,15 @@ async def test_pardon_command(setup_test_db: Database):
         action_taken="TIMEOUT_10M",
     )
 
+    log = AsyncMock(spec=discord.TextChannel)
+    log.permissions_for = MagicMock(return_value=discord.Permissions.all())
+    interaction.guild.get_channel = MagicMock(return_value=log)
+    await setup_test_db.set_mod_log_channel(interaction.guild_id, 999)
+
     interaction.response.send_message.reset_mock()
     await pardon_user.callback(interaction, target_user)
+    posted = str(log.send.call_args[1]["view"].to_components())
+    assert f"Offense #{off_id} pardoned" in posted and "Timeout lifted" in posted
     args, _ = interaction.response.send_message.call_args
     assert f"Pardoned Offense #{off_id}" in args[0]
     target_user.timeout.assert_called_once_with(None, reason=pytest.approx(None, abs=1) if False else unittest_any())

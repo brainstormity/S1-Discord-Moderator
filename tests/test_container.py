@@ -3,10 +3,17 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 import discord
-from container import ReplyView, ContainerBuilder, create_container, create_container_view
+from container import ReplyView, ContainerBuilder, create_container, create_container_view, discord_time
 from config import CONTAINER_FOOTER
 from moderator import send_user_dm, ModLogActionView
 from profile_views import SampledMessagesPaginationView
+
+
+def test_discord_time():
+    expected = "<t:1798036411:f> (<t:1798036411:R>)"
+    assert discord_time("2026-12-23T14:33:31.883000+00:00") == expected
+    assert discord_time("2026-12-23 14:33:31") == expected
+    assert discord_time(None) == discord_time("junk") == "Unknown time"
 
 
 def test_create_container_basic():
@@ -85,7 +92,7 @@ async def test_mod_log_action_view_with_container():
     assert len(comps) == 2
     assert comps[0]["type"] == 17  # Container
     assert comps[1]["type"] == 1   # ActionRow
-    assert len(comps[1]["components"]) == 2  # Pardon and Ban buttons
+    assert len(comps[1]["components"]) == 1  # Pardon button
 
 
 @pytest.mark.asyncio

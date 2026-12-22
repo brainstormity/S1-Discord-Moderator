@@ -145,30 +145,3 @@ async def test_pardon_and_dynamic_false_flags(db: Database):
     assert len(feedback) == 1
     assert feedback[0]["feedback_type"] == "FALSE_FLAG"
     assert feedback[0]["moderator_id"] == 999
-
-
-@pytest.mark.asyncio
-async def test_escalate_to_ban(db: Database):
-    guild_id = 500
-    user_id = 600
-
-    off_id, _ = await db.record_offense(
-        guild_id=guild_id,
-        user_id=user_id,
-        channel_id=300,
-        message_content="dangerous phishing site",
-        state_summary="state...",
-        classification="SCAM_LINK",
-        confidence=0.99,
-        noul=0.99,
-        action_taken="TIMEOUT_10M",
-    )
-
-    success = await db.escalate_offense_to_ban(offense_id=off_id, moderator_id=888)
-    assert success is True
-
-    history = await db.get_user_offenses(guild_id, user_id)
-    assert history[0]["status"] == "BANNED"
-
-    feedback = await db.get_feedback_records(guild_id)
-    assert feedback[0]["feedback_type"] == "CONFIRMED_THREAT"
