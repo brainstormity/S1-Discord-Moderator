@@ -721,7 +721,7 @@ class MessageModerator:
             settings,
             "## ⏳ Today's AI quota is used up\n"
             f"AI checks resume <t:{int(governor.reset_at())}:R>. Messages are allowed through "
-            "until then. Flood and send-and-delete protection don't use AI and stay active.\n"
+            "until then. The flood, send-and-delete and link guards don't need AI and stay active.\n"
             "The last 5% of the quota is kept for messages with links or mass pings.",
         )
 

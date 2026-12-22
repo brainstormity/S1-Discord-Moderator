@@ -8,7 +8,7 @@ A Discord moderation bot built on fast "System 1" decision models. It uses Googl
 
 - **Spam and scam detection**: Messages are classified by AI and removed if flagged. Links and mass pings are checked immediately; other messages wait briefly so many can share one request. Edited messages are checked again.
 - **Hidden scam links**: The address of every link is judged separately from the message, so "is `<scam link>` a scam?" can't be used to sneak a live link past the bot. The member gets the normal warning steps and a note on how to ask safely. Staff can still quote such links.
-- **Link guard**: Members can link to well-known sites and any site an administrator allows. Other links and self-promotion are removed with a friendly note in the channel and a copy in the mod log, but no offense or timeout. After 3 reminders in a day, further links count as offenses. Scam links always count.
+- **Link guard**: Members can link to well-known sites and any site an administrator allows (`/allow-site` shows the list). Other links and self-promotion are removed with a friendly note in the channel and a copy in the mod log, but no offense or timeout. After 3 reminders in a day, further links count as offenses. Scam links always count.
 - **Send-and-delete guard**: Members who repeatedly post messages and quickly delete them get a warning DM and a 5-minute timeout. After that, timeouts last 24 hours, then 7 days, then 28 days. Moderators see what was deleted.
 - **Flood guard**: Posting 6 messages in 8 seconds, or the same message 4 times in a minute, causes a timeout and removes the messages. This uses no AI quota.
 - **Progressive discipline** (AI detections):
@@ -20,8 +20,8 @@ A Discord moderation bot built on fast "System 1" decision models. It uses Googl
 - **Rolling message cache & channel fallback**:
   - Passively logs incoming chat messages into a local SQLite database with timestamps.
   - If a member is new or has no cached history, moderators can pick a channel from a dropdown to fetch recent messages on the fly. All scanned messages are cached so subsequent lookups are instant.
-- **Mod logs with 1-click actions**: Every removal, warning, timeout, pardon and service notice is posted to the `#mod-log` channel an administrator picks with `/set-mod-log`, with a button for administrators to pardon false positives.
-- **Dynamic false-flag learning**: When an admin pardons a message, that message is saved as a safe precedent and included in future AI checks for that server, preventing repeated false alarms.
+- **Mod log channel**: Every removal, warning, timeout, pardon and service notice is posted to the `#mod-log` channel an administrator picks with `/set-mod-log`, with a button for administrators to pardon false positives after a private confirmation.
+- **Dynamic false-flag learning**: When an admin pardons a message the AI flagged as spam or a scam, that message is saved as a safe precedent and included in future AI checks for that server, preventing repeated false alarms.
 
 ## Commands
 
@@ -38,7 +38,7 @@ A Discord moderation bot built on fast "System 1" decision models. It uses Googl
 | `/set-link-guard` | `enabled` | Administrator | On (default): only allowed sites. Off: any link that isn't a scam or spam. |
 | `/allow-site` | `domain`, `[remove]` | Administrator | Allows links to a site, or removes it from the list. |
 | `/quota` | None | Moderate Members | Shows today's AI quota usage. |
-| `/pardon` | `user` | Administrator | Manually lifts a timeout, pardons the latest offense, and saves it as safe memory. |
+| `/pardon` | `user` | Administrator | Manually lifts a timeout, and pardons the latest offense. AI spam and scam flags are also saved as safe memory. |
 | `/export-feedback`| `file_format` (json/csv) | Administrator | Exports flagged messages and pardon history for offline review. |
 | `/mod-config` | None | Administrator | Shows current server settings and active false-flag precedent count. |
 | `/help` | None | Moderate Members | Displays an ephemeral reference guide of all available commands. |
@@ -77,7 +77,7 @@ DATABASE_PATH=bot_data.db
 COMMAND_PREFIX=!
 ```
 
-**Upgrading from Jev-Moderation-Bot?** Your database is upgraded automatically. If `.env` only has `TYPESAFE_API_KEY`, the bot keeps using Jev; add `GEMINI_API_KEY` to switch. Grant the new **View Audit Log** permission, then run `!sync` once to register the new commands. The link guard is on by default; use `/set-link-guard` to turn it off.
+**Upgrading from Jev-Moderation-Bot?** Your database is upgraded automatically. If `.env` only has `TYPESAFE_API_KEY`, the bot keeps using Jev; add `GEMINI_API_KEY` to switch. Grant the new **View Audit Log** permission, then run `!sync` once to register the new commands. The link guard is on by default; use `/set-link-guard` to turn it off. The bot no longer bans anyone, so you can remove its Ban Members permission. Batching, `/quota` and hidden scam link detection need Gemini.
 
 ### 4. Discord Bot Permissions
 In the Discord Developer Portal, enable these **Privileged Gateway Intents** under the **Bot** tab:
@@ -111,8 +111,8 @@ You can run the owner prefix command either by **DMing the bot directly** or run
 
 #### Sync Options
 - `!sync` — Syncs all slash commands globally (recommended for production deployment).
-- `!sync ~` — Syncs slash commands specifically to the current server (instant, skips Discord's global propagation delay).
-- `!sync *` — Copies global application commands to the current server and syncs.
+- `!sync *` — Copies all commands to the current server and syncs. Best for testing in one server.
+- `!sync ~` — Re-syncs only commands already registered to the current server. It does not add the bot's commands to a new server; use `!sync *` for that.
 - `!sync ^` — Clears all commands from the current server.
 - `!sync <guild_id_1> <guild_id_2>` — Syncs specific server IDs (e.g. `!sync 1234567890 9876543210`).
 
@@ -127,7 +127,7 @@ Google's published free limits for `gemini-decision-2`, per Google project, are 
 | 10 | 475 | 100,000 |
 | 25 (bot maximum) | 518 | 250,000 |
 
-The bot keeps 10% per-minute headroom, so expect slightly less at peak. Run `python scripts/capacity.py 60` to recalculate for your message length or limits.
+Messages with links use about 70 more tokens each. The bot keeps 10% per-minute headroom, so expect slightly less at peak. Run `python scripts/capacity.py 60` to recalculate for your message length or limits.
 
 How the bot stays within the limits:
 - Batches only grow when chat is busy. In a quiet server each message is sent within about 1.5 seconds.
@@ -176,12 +176,14 @@ When an admin clicks **Pardon (False Flag)** in the `#mod-log` channel:
 3. On future message evaluations in that server, recent pardoned messages are fed directly into the model's prompt as verified legitimate examples.
 4. The bot immediately learns server-specific slang, links, and jokes without retraining.
 
+Only AI spam and scam flags are remembered this way. Pardoning a flood, a send-and-delete, repeated links or a hidden scam link clears the offense but doesn't teach the AI that the message is safe.
+
 ## Fail-Open Architecture & Outage Monitoring
 
 To protect communities from accidental mass deletions or bot crashes during upstream API outages, the moderation engine **fails open**:
-- If an AI evaluation encounters a connection error, invalid API key, or unexpected exception, the message is allowed through unmoderated rather than deleted.
+- If an AI evaluation encounters a connection error, invalid API key, or unexpected exception, the message is allowed through without an AI check rather than deleted. The flood, send-and-delete and link guards don't need AI and keep working.
 - **Outage Warning**: If evaluations fail for 3 consecutive messages in a server, the bot dispatches a one-time warning alert to the configured `#mod-log` channel, notifying administrators that automated moderation is temporarily offline.
-- **Quota used up**: The bot posts one notice per day. Flood and send-and-delete protection keep working.
+- **Quota used up**: The bot posts one notice per day. The guards that don't need AI keep working.
 - **Blocked by Google**: If Google's safety filter refuses a message, the bot asks moderators to review it.
 - **Deduplication**: Additional message failures while in the outage state log warnings internally but do not spam `#mod-log`.
 - **Recovery Notification**: Once a message evaluation succeeds after an outage, the bot resets the failure counter and posts an operational recovery notification to `#mod-log` confirming that automated moderation has resumed.
@@ -193,7 +195,7 @@ Run the test suite with pytest:
 python3 -m pytest -v
 ```
 
-Tests cover SQLite migrations, message caching, channel scraping logic, escalation ladders, admin view permissions, and slash commands.
+Tests cover SQLite migrations, message caching, channel scraping logic, escalation ladders, admin view permissions, slash commands, quota limits, batching, and the flood, link and send-and-delete guards. They run offline and need no API keys.
 
 ## License
 
