@@ -54,7 +54,7 @@ You can also right-click any user in Discord -> **Apps** -> **Generate AI Profil
 
 ### 2. Install dependencies
 ```bash
-git clone https://github.com/brainstormity/Jev-Moderation-Bot.git S1-Discord-Moderator
+git clone https://github.com/brainstormity/S1-Discord-Moderator.git
 cd S1-Discord-Moderator
 
 python3 -m venv venv
